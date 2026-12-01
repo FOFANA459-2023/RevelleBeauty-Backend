@@ -215,12 +215,18 @@ jobs:
       - name: Image name (lowercase, as GHCR requires)
         run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
+      # Busts the cached OS-upgrade layer daily, so Debian security fixes
+      # land in the image instead of a stale cached layer failing the scan.
+      - name: OS patch date
+        run: echo "OS_PATCH_DATE=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
+
       - name: Build (loaded locally for testing)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           tags: revelle-api:ci
+          build-args: OS_PATCH_DATE=${{ env.OS_PATCH_DATE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -283,6 +289,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: OS_PATCH_DATE=${{ env.OS_PATCH_DATE }}
           cache-from: type=gha
           sbom: true
           provenance: mode=max

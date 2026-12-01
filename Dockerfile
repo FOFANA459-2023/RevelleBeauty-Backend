@@ -33,7 +33,11 @@ FROM ${NODE_IMAGE} AS runtime
 # OS security patches released since the base image was cut. Then npm and
 # corepack go: the server never installs anything at runtime, and a package
 # manager in the image is attack surface plus its own stream of CVEs.
-RUN apt-get update \
+# OS_PATCH_DATE (CI passes today's date) re-runs this step at least daily:
+# without it a cached layer would keep shipping last month's packages.
+ARG OS_PATCH_DATE=unset
+RUN echo "OS patches as of ${OS_PATCH_DATE}" \
+ && apt-get update \
  && apt-get upgrade -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* \
  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
