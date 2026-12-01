@@ -73,12 +73,21 @@ const schema = z.object({
    *           never blocked.
    * 'smtp'    sends via SMTP submission (port 587/465 — open on Oracle
    *           Cloud; only port 25 is blocked). E.g. Gmail app password.
+   * 'emailjs' sends via the EmailJS REST API from the server (the Gmail
+   *           account is connected inside EmailJS, so no app password here).
    */
-  MAIL_DRIVER: z.enum(['console', 'resend', 'smtp']).default('console'),
+  MAIL_DRIVER: z.enum(['console', 'resend', 'smtp', 'emailjs']).default('console'),
   MAIL_FROM: z.string().default('Revelle Beauty <onboarding@resend.dev>'),
   /** Where customer replies go (the business inbox), whichever account sends. */
   MAIL_REPLY_TO: z.preprocess((v) => (v === '' ? undefined : v), z.string().email().optional()),
   RESEND_API_KEY: z.string().optional(),
+  EMAILJS_SERVICE_ID: z.string().optional(),
+  EMAILJS_TEMPLATE_ID: z.string().optional(),
+  EMAILJS_PUBLIC_KEY: z.string().optional(),
+  /** Required: server calls are signed with it (EmailJS → Account → API keys). */
+  EMAILJS_PRIVATE_KEY: z.string().optional(),
+  /** Only changed by tests, which point it at a stand-in EmailJS server. */
+  EMAILJS_API_URL: z.string().url().default('https://api.emailjs.com'),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_USER: z.string().optional(),
@@ -166,6 +175,15 @@ if (isProd) {
   }
   if (env.MAIL_DRIVER === 'smtp' && (!env.SMTP_HOST || !env.SMTP_USER || !env.SMTP_PASS)) {
     console.error('MAIL_DRIVER=smtp requires SMTP_HOST, SMTP_USER and SMTP_PASS');
+    process.exit(1);
+  }
+  if (
+    env.MAIL_DRIVER === 'emailjs' &&
+    (!env.EMAILJS_SERVICE_ID || !env.EMAILJS_TEMPLATE_ID || !env.EMAILJS_PUBLIC_KEY || !env.EMAILJS_PRIVATE_KEY)
+  ) {
+    console.error(
+      'MAIL_DRIVER=emailjs requires EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, EMAILJS_PUBLIC_KEY and EMAILJS_PRIVATE_KEY',
+    );
     process.exit(1);
   }
   if (env.WHATSAPP_DRIVER === 'callmebot' && (!env.CALLMEBOT_API_KEY || !env.STORE_WHATSAPP)) {

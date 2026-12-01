@@ -4,6 +4,8 @@ import { getPool, closePool } from './db/pool.js';
 import { runMigrations } from './db/migrate.js';
 import { seedAdminUser } from './db/seed-admin.js';
 import { buildApp } from './app.js';
+import { verifyMailer } from './lib/mailer.js';
+import { processEmailOutbox } from './lib/emailOutbox.js';
 
 const pool = await getPool();
 await runMigrations(pool);
@@ -13,6 +15,12 @@ const app = buildApp(pool);
 const server = app.listen(env.PORT, () => {
   logger.info(`revelle api listening on http://localhost:${env.PORT}`);
 });
+
+// Mail: check the login now, then keep retrying any email that failed.
+void verifyMailer();
+const outboxTimer = setInterval(() => {
+  processEmailOutbox(pool).catch((err) => logger.error({ err }, 'email outbox run failed'));
+}, 60 * 1000);
 
 // Hourly: expire stale pending orders.
 const expiryTimer = setInterval(async () => {
@@ -30,6 +38,7 @@ const expiryTimer = setInterval(async () => {
 async function shutdown(signal: string): Promise<void> {
   logger.info(`${signal} received — shutting down`);
   clearInterval(expiryTimer);
+  clearInterval(outboxTimer);
   server.close(async () => {
     await closePool();
     process.exit(0);

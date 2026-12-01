@@ -13,7 +13,7 @@ import { storage } from '../../lib/storage.js';
 import { invalidateCatalog } from '../../lib/cache.js';
 import { priceCart } from './pricing.service.js';
 import { getSettings } from '../catalog/catalog.service.js';
-import { sendMail } from '../../lib/mailer.js';
+import { queueEmail } from '../../lib/emailOutbox.js';
 import { sendStoreWhatsApp } from '../../lib/whatsapp.js';
 import {
   customerOrderEmail,
@@ -271,16 +271,27 @@ const mailLinks = (): Links => ({
   storeWhatsapp: env.STORE_WHATSAPP ?? null,
 });
 
-async function notifyNewOrder(pool: Pool | PoolClient, orderId: string): Promise<void> {
+/**
+ * The paid-order emails (customer receipt + store copy) and the store
+ * WhatsApp. Emails go through the outbox: a failed send is retried until it
+ * is delivered, not lost. Exported so a missed order can be re-sent.
+ */
+export async function notifyNewOrder(pool: Pool, orderId: string): Promise<void> {
   const order = await loadOrderForMessage(pool, orderId);
   const links = mailLinks();
   const adminUrl = `${links.site}/admin/orders/${order.id}`;
   const jobs: [string, Promise<void>][] = [
-    ['customer email', sendMail(customerOrderEmail(order, links))],
+    ['customer email', queueEmail(pool, customerOrderEmail(order, links), { kind: 'order_paid_customer', orderId })],
     ['store whatsapp', sendStoreWhatsApp(storeOrderWhatsApp(order, { adminUrl }))],
   ];
   if (env.STORE_ORDER_EMAIL) {
-    jobs.push(['store email', sendMail(storeOrderEmail(order, { to: env.STORE_ORDER_EMAIL, adminUrl, links }))]);
+    jobs.push([
+      'store email',
+      queueEmail(pool, storeOrderEmail(order, { to: env.STORE_ORDER_EMAIL, adminUrl, links }), {
+        kind: 'order_paid_store',
+        orderId,
+      }),
+    ]);
   }
   const results = await Promise.allSettled(jobs.map(([, p]) => p));
   results.forEach((r, i) => {
@@ -303,7 +314,10 @@ export async function notifyStatusChange(
   try {
     const order = await loadOrderForMessage(pool, orderId);
     if (!order.email) return;
-    await sendMail(customerStatusEmail(order, stage, mailLinks(), storeNote));
+    await queueEmail(pool, customerStatusEmail(order, stage, mailLinks(), storeNote), {
+      kind: `order_${stage}`,
+      orderId,
+    });
   } catch (err) {
     logger.error({ err, orderId, stage }, 'status email failed');
   }
@@ -336,7 +350,7 @@ export interface PaidDetails {
 }
 
 export async function markOrderPaid(
-  db: Pool | PoolClient,
+  db: Pool,
   orderId: string,
   d: PaidDetails,
 ): Promise<void> {

@@ -19,6 +19,7 @@ RUN_ID="smoke-$$-$RANDOM"
 NET="$RUN_ID-net"
 DB="$RUN_ID-db"
 API="$RUN_ID-api"
+MOCK="$RUN_ID-emailjs"
 PORT="${SMOKE_PORT:-4010}"
 BASE="http://127.0.0.1:$PORT"
 SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -29,7 +30,7 @@ cleanup() {
   if [ "$status" -ne 0 ]; then
     echo "---- api logs ----"; docker logs "$API" 2>&1 | tail -60 || true
   fi
-  docker rm -f "$API" "$DB" >/dev/null 2>&1 || true
+  docker rm -f "$API" "$DB" "$MOCK" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   exit "$status"
 }
@@ -109,6 +110,77 @@ done
 [ "$(docker exec "$API" id -u)" != 0 ] && pass "runs as a non-root user" || fail "runs as root"
 docker exec "$API" sh -c 'touch /app/dist/x' 2>/dev/null && fail "root filesystem is writable" || pass "root filesystem read-only"
 docker exec "$API" sh -c 'command -v npm' >/dev/null 2>&1 && fail "npm present in the runtime image" || pass "no package manager in the image"
+
+# ── EmailJS (a stand-in EmailJS server on the Docker network: nothing is sent) ──
+echo "Restarting with EmailJS mail…"
+# Records every request; refuses mail addressed to fail@… like EmailJS does
+# when the connected Gmail account rejects it.
+docker run -d --name "$MOCK" --network "$NET" --read-only --cap-drop ALL --no-healthcheck "$IMAGE" node -e '
+require("http").createServer((q, s) => {
+  let d = "";
+  q.on("data", (c) => (d += c));
+  q.on("end", () => {
+    console.log("EMAILJS " + q.method + " " + q.url + " " + d);
+    const refuse = d.includes("fail@smoke.test");
+    s.writeHead(refuse ? 412 : 200, { "Content-Type": "text/plain" })
+      .end(refuse ? "Gmail_API: Invalid grant" : "OK");
+  });
+}).listen(8080);' >/dev/null
+EMAILJS=(-e MAIL_DRIVER=emailjs -e EMAILJS_API_URL="http://$MOCK:8080"
+  -e EMAILJS_SERVICE_ID=service_smoke -e EMAILJS_TEMPLATE_ID=template_smoke
+  -e EMAILJS_PUBLIC_KEY=public_smoke -e EMAILJS_PRIVATE_KEY="private_smoke$SECRET"
+  -e MAIL_REPLY_TO=hello@shop.example)
+start_api "${EMAILJS[@]}"
+wait_healthy
+pass "boots with MAIL_DRIVER=emailjs"
+
+site_post() { # $1 = path, $2 = JSON body
+  curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE$1" -H "X-Origin-Auth: $SECRET" \
+    -H 'Origin: https://shop.example' -H 'Content-Type: application/json' -d "$2"
+}
+emailjs_log() { docker logs "$MOCK" 2>&1; }
+wait_for_mail() { # $1 = text the request must contain
+  for _ in $(seq 1 20); do emailjs_log | grep -q "$1" && return 0; sleep 0.5; done
+  return 1
+}
+health_mail() { curl -s "$BASE/api/health" | sed -n 's/.*"mail":"\([a-z]*\)".*/\1/p'; }
+
+[ "$(site_post /api/auth/register '{"email":"shopper@smoke.test","password":"smoke-pass-123","name":"Amara Smoke"}')" = 201 ] \
+  || [ "$(site_post /api/auth/login '{"email":"shopper@smoke.test","password":"smoke-pass-123"}')" = 200 ] \
+  || fail "could not create the smoke-test shopper"
+[ "$(site_post /api/auth/forgot-password '{"email":"shopper@smoke.test"}')" = 200 ] || fail "forgot-password"
+wait_for_mail 'shopper@smoke.test' && pass "password-reset email handed to EmailJS" || fail "no EmailJS request was made"
+req="$(emailjs_log | grep 'shopper@smoke.test' | head -1)"
+echo "$req" | grep -q 'EMAILJS POST /api/v1.0/email/send' && pass "EmailJS send endpoint, POST" || fail "wrong EmailJS endpoint: $req"
+echo "$req" | grep -q '"service_id":"service_smoke"' && echo "$req" | grep -q '"template_id":"template_smoke"' \
+  && pass "service and template IDs sent" || fail "service/template IDs missing"
+echo "$req" | grep -q '"user_id":"public_smoke"' && echo "$req" | grep -q "\"accessToken\":\"private_smoke$SECRET\"" \
+  && pass "signed with the public + private key" || fail "EmailJS keys missing"
+echo "$req" | grep -q '"reply_to":"hello@shop.example"' && pass "reply-to is the business inbox" || fail "reply-to missing"
+echo "$req" | grep -q 'https://shop.example/reset-password?token=' && pass "email carries the reset link" || fail "reset link missing"
+[ "$(health_mail)" = ok ] && pass "health check reports mail ok" || fail "health mail status: $(health_mail)"
+docker logs "$API" 2>&1 | grep -q "private_smoke$SECRET" && fail "EmailJS private key leaked into the API logs" \
+  || pass "EmailJS private key never logged"
+
+[ "$(site_post /api/auth/register '{"email":"fail@smoke.test","password":"smoke-pass-123","name":"Refused Smoke"}')" = 201 ] \
+  || fail "could not create the refused shopper"
+[ "$(site_post /api/auth/forgot-password '{"email":"fail@smoke.test"}')" = 200 ] \
+  && pass "an EmailJS refusal doesn't change the response (no account oracle)" || fail "refusal leaked into the response"
+for _ in $(seq 1 20); do [ "$(health_mail)" = failing ] && break; sleep 0.5; done
+[ "$(health_mail)" = failing ] && pass "an EmailJS refusal shows on the health check" || fail "refusal not reported: $(health_mail)"
+
+echo "Restarting with EmailJS but no keys (must refuse to start)…"
+start_api -e MAIL_DRIVER=emailjs
+for _ in $(seq 1 30); do
+  [ "$(docker inspect -f '{{.State.Running}}' "$API")" = false ] && break
+  sleep 1
+done
+if [ "$(docker inspect -f '{{.State.Running}}' "$API")" = false ] \
+  && docker logs "$API" 2>&1 | grep -q 'MAIL_DRIVER=emailjs requires'; then
+  pass "EmailJS without its keys refuses to start"
+else
+  fail "EmailJS without keys started anyway"
+fi
 
 # ── Live-mode Stripe configuration (fake keys: nothing reaches Stripe) ──
 echo "Restarting with live-mode Stripe settings…"

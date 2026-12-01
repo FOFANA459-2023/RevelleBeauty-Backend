@@ -1,10 +1,12 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
-import { mailOutboxForTest } from '../../src/lib/mailer.js';
+import { mailFailureForTest, mailOutboxForTest } from '../../src/lib/mailer.js';
+import { backoffMinutes, processEmailOutbox } from '../../src/lib/emailOutbox.js';
 import { whatsappOutboxForTest } from '../../src/lib/whatsapp.js';
 
 let app: Express;
+let pool: import('pg').Pool;
 let cookie = '';
 let variantId = '';
 let orderId = '';
@@ -27,7 +29,7 @@ beforeAll(async () => {
   const { getPool } = await import('../../src/db/pool.js');
   const { seedAdminUser } = await import('../../src/db/seed-admin.js');
   const { buildApp } = await import('../../src/app.js');
-  const pool = await getPool();
+  pool = await getPool();
   await seedAdminUser(pool);
   app = buildApp(pool);
 
@@ -120,5 +122,51 @@ describe('new-order notifications', () => {
     await settle(3);
     await new Promise((r) => setTimeout(r, 100));
     expect(mine().map((m) => m.subject.replace(/^.* is |^.* was /, ''))).toEqual(['packed', 'on its way', 'delivered']);
+  });
+});
+
+describe('order emails survive a mail outage', () => {
+  // The 2026-11-20 incident: Gmail rejected the SMTP password, the paid
+  // order's emails failed once and were never sent. Now they wait and retry.
+  it('a paid order emailed while the mail server rejects us is delivered once it recovers', async () => {
+    mailOutboxForTest.length = 0;
+    const session = await request(app).post('/api/checkout/session').set('Cookie', cookie)
+      .send({ items: [{ variantId, quantity: 1 }], shipping: SHIPPING });
+    const { sessionId, orderId: id } = session.body;
+
+    mailFailureForTest.error = new Error('Invalid login: 535-5.7.8 Username and Password not accepted');
+    try {
+      expect((await request(app).post('/api/checkout/mock-pay').send({ sessionId })).status).toBe(200);
+    } finally {
+      mailFailureForTest.error = null;
+    }
+    expect(mailOutboxForTest).toHaveLength(0);
+
+    const waiting = await pool.query(
+      `select kind, attempts, last_error from email_outbox where order_id = $1 and sent_at is null order by kind`, [id]);
+    expect(waiting.rows.map((r) => r.kind)).toEqual(['order_paid_customer', 'order_paid_store']);
+    expect(waiting.rows[0].attempts).toBe(1);
+    expect(waiting.rows[0].last_error).toContain('535');
+
+    // Not due yet: the retry waits out its backoff.
+    await processEmailOutbox(pool);
+    expect(mailOutboxForTest).toHaveLength(0);
+
+    // Time passes (backoff elapses) and the password is fixed: both go out, once.
+    await pool.query(`update email_outbox set next_attempt_at = now() where order_id = $1`, [id]);
+    expect(await processEmailOutbox(pool)).toBe(2);
+    expect(await processEmailOutbox(pool)).toBe(0);
+    expect(mailOutboxForTest.map((m) => m.to).sort()).toEqual(['notify@test.local', 'orders@test.local']);
+    const left = await pool.query(`select count(*)::int n from email_outbox where order_id = $1 and sent_at is null`, [id]);
+    expect(left.rows[0].n).toBe(0);
+  });
+
+  it('retries back off and cap at an hour', () => {
+    expect([1, 2, 3, 4, 7, 8, 50].map(backoffMinutes)).toEqual([1, 2, 4, 8, 60, 60, 60]);
+  });
+
+  it('health check reports the mail status', async () => {
+    const res = await request(app).get('/api/health');
+    expect(res.body.mail).toBeDefined();
   });
 });

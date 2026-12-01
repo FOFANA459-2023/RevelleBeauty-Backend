@@ -40,6 +40,7 @@ import { adminImageRoutes } from './modules/admin/images.routes.js';
 import { adminCategoryRoutes } from './modules/admin/categories.routes.js';
 import { adminOrderRoutes } from './modules/admin/orders.routes.js';
 import { adminReviewRoutes, reviewRoutes } from './modules/reviews/reviews.routes.js';
+import { getMailStatus } from './lib/mailer.js';
 
 export function buildApp(pool: Pool): express.Express {
   const app = express();
@@ -76,7 +77,9 @@ export function buildApp(pool: Pool): express.Express {
   }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, ts: Date.now() });
+    // `mail` is 'failing' when the mail server rejects us (e.g. a revoked
+    // Gmail app password) — the API still serves, emails wait in the outbox.
+    res.json({ ok: true, ts: Date.now(), mail: getMailStatus() });
   });
 
   const api = express.Router();
