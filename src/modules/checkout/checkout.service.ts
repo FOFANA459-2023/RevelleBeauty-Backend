@@ -172,6 +172,11 @@ export async function createCheckoutSession(
   const session = await stripe.checkout.sessions.create(
     {
       mode: 'payment',
+      // Charge in the store's currency only. With Adaptive Pricing on, Stripe
+      // lets the shopper pay in their local currency (yen, CAD…), the paid
+      // currency then differs from the order's, and the order is held for
+      // review with no confirmation email. Their bank converts instead.
+      adaptive_pricing: { enabled: false },
       line_items: lines.map((l) => ({
         quantity: l.quantity,
         price_data: {
